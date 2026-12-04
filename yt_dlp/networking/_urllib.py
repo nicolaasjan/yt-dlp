@@ -40,7 +40,11 @@ from .exceptions import (
 from ..dependencies import brotli
 from ..socks import ProxyError as SocksProxyError
 from ..utils import update_url_query
-from ..utils.networking import normalize_url, select_proxy
+from ..utils.networking import (
+    _should_strip_sensitive_headers,
+    normalize_url,
+    select_proxy,
+)
 
 SUPPORTED_ENCODINGS = ['gzip', 'deflate']
 CONTENT_DECODE_ERRORS = [zlib.error, OSError]
@@ -53,8 +57,7 @@ if brotli:
 def _create_http_connection(http_class, source_address, *args, **kwargs):
     hc = http_class(*args, **kwargs)
 
-    if hasattr(hc, '_create_connection'):
-        hc._create_connection = create_connection
+    hc._create_connection = create_connection
 
     if source_address is not None:
         hc.source_address = (source_address, 0)
@@ -161,6 +164,7 @@ class HTTPHandler(urllib.request.AbstractHTTPHandler):
         if decoded_response is not None:
             resp = urllib.request.addinfourl(io.BytesIO(decoded_response), old_resp.headers, old_resp.url, old_resp.code)
             resp.msg = old_resp.msg
+            resp.reason = old_resp.reason
 
         return resp
 
@@ -175,8 +179,6 @@ def make_socks_conn_class(base_class, socks_proxy):
     proxy_args = make_socks_proxy_opts(socks_proxy)
 
     class SocksConnection(base_class):
-        _create_connection = create_connection
-
         def connect(self):
             self.sock = create_connection(
                 (proxy_args['addr'], proxy_args['port']),
@@ -214,7 +216,25 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
         # Technically the Cookie header should be in unredirected_hdrs,
         # however in practice some may set it in normal headers anyway.
         # We will remove it here to prevent any leaks.
-        remove_headers = ['Cookie']
+        # We also strip the Proxy-Authorization header to align
+        # our behavior with a pending CPython security patch PR:
+        # - https://github.com/python/cpython/pull/157584
+        # - https://github.com/python/cpython/issues/157583
+        # Since we are overriding this method where part of the CPython
+        # fix is being applied, we'll need to keep it in our remove_headers
+        remove_headers = ['Cookie', 'Proxy-Authorization']
+
+        # We can always strip the Cookie header because it will be
+        # recalculated for the redirected request using the cookiejar,
+        # but we need to actually check if this is a cross-origin redirect
+        # before stripping any other potentially sensitive headers.
+        if _should_strip_sensitive_headers(req.full_url, newurl):
+            # There is a pending CPython PR to strip Authorization:
+            # - https://github.com/python/cpython/pull/11292
+            # - https://github.com/python/cpython/issues/77842
+            # However, since we are overriding the method where the
+            # CPython fix is being applied, we'll still need our fix
+            remove_headers.append('Authorization')
 
         new_method = get_redirect_method(req.get_method(), code)
         # only remove payload if method changed (e.g. POST to GET)
@@ -303,9 +323,15 @@ class UrllibResponseAdapter(Response):
                 # urllib's addinfourl does not close the underlying fp automatically when fully read
                 if isinstance(underlying, io.BytesIO):
                     # data URLs or in-memory responses (e.g. gzip/deflate/brotli decoded)
-                    with underlying.getbuffer() as view:
-                        fully_read = underlying.tell() >= len(view)
-                    if fully_read:
+                    position = underlying.tell()
+                    # Avoid getbuffer(): it triggers the Python Buffer Protocol & creates a "lock" on the memory
+                    # Use seek() instead of getvalue():
+                    # on PyPy, after a partial read, every call to getvalue() rebuilds the whole buffer
+                    # https://github.com/pypy/pypy/blob/release-pypy3.12-v8.0.1/rpython/rlib/rStringIO.py#L129-L149
+                    # https://github.com/pypy/pypy/blob/release-pypy3.12-v8.0.1/rpython/rlib/rStringIO.py#L42-L50
+                    size = underlying.seek(0, io.SEEK_END)
+                    underlying.seek(position)
+                    if position >= size:
                         self.close()
                 elif isinstance(underlying, io.BufferedReader) and amt is None:
                     # file URLs.
